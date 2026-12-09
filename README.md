@@ -19,7 +19,7 @@ Features:
 
 ## Requirements
 
-* A PostgreSQL database (Amazon Aurora PostgreSQL or Amazon RDS Multi-AZ recommended for synchronous/RPO=0 leader safety).
+* A PostgreSQL-compatible database with synchronous/RPO=0 replication for leader safety: **Amazon Aurora DSQL** (serverless, active-active across 3 AZs, with no idle instances to pay for), **Amazon Aurora PostgreSQL**, or **Amazon RDS for PostgreSQL (Multi-AZ)**.
 * The [ClockBound 3.0 daemon](https://github.com/aws/clock-bound) on each AWS host.
 * TCP connectivity between cluster nodes on the configured `host:port` (and gRPC port, defaulting to `port+1`).
 
@@ -63,7 +63,7 @@ go test -race -v ./...
 CGO_ENABLED=0 go test -v ./...
 ```
 
-### PostgreSQL integration tests
+### PostgreSQL and Aurora DSQL integration tests
 
 Start a local PostgreSQL 16 container and set `POSTGRES_DSN` to also run `TestPostgresCluster` (uses an injected test clock via `WithClock`):
 
@@ -80,6 +80,15 @@ POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disabl
 # Linux without libclockbound installed:
 POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
   CGO_ENABLED=0 go test -v ./...
+```
+
+**Using Amazon Aurora DSQL:** Works unmodified against Aurora DSQL. Configure your `*sql.DB` with IAM token refresh (for example, `awslabs/aurora-dsql-connectors/go/pgx` or a `pgx` `BeforeConnect` hook) and `db.SetConnMaxLifetime(45 * time.Minute)` to stay within Aurora DSQL's 1-hour connection limit. For quick CLI testing:
+
+```sh
+HOST="<cluster-id>.dsql.<region>.on.aws"
+TOKEN=$(aws dsql generate-db-connect-admin-auth-token --region <region> --hostname "$HOST")
+POSTGRES_DSN="postgres://admin:$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TOKEN")@${HOST}:5432/postgres?sslmode=require" \
+  go test -race -v -run 'TestPostgresCluster' ./...
 ```
 
 ## Running a multi-node cluster on AWS
