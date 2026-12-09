@@ -49,18 +49,40 @@ go op.Run(ctx, done)
 
 ## Testing
 
+### Unit tests (no ClockBound or PostgreSQL required)
+
+Covers options, membership management, TCP broadcast connection pooling (`pool_test.go`), and wire protocol handlers (`protocol_test.go`):
+
 ```sh
-# Unit tests (no ClockBound or Postgres required):
+# macOS (or Linux with libclockbound installed):
 go test -race -v ./...
 
-# Include PostgreSQL integration tests:
-POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
-  go test -race -v ./...
+# Linux without libclockbound installed:
+CGO_ENABLED=0 go test -v ./...
 ```
 
-## Running the sample on AWS
+### PostgreSQL integration tests
 
-An Amazon Linux 2023 cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an EC2 [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with ClockBound 3.0 and `hedge`. Update the `ExecStart` database DSN (or switch to IAM auth / Secrets Manager) before launching.
+Start a local PostgreSQL 16 container and set `POSTGRES_DSN` to also run `TestPostgresCluster` (uses an injected test clock via `WithClock`):
+
+```sh
+docker run --rm -d --name hedge-pg \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=spindle \
+  -p 5432:5432 postgres:16
+
+# macOS (or Linux with libclockbound installed):
+POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
+  go test -race -v ./...
+
+# Linux without libclockbound installed:
+POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
+  CGO_ENABLED=0 go test -v ./...
+```
+
+## Running a multi-node cluster on AWS
+
+An Amazon Linux 2023 cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an EC2 [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with ClockBound 3.0 and `hedge`. Update the `ExecStart` database DSN (or switch to IAM auth / Secrets Manager) before launching, and ensure the security group allows intra-cluster TCP traffic on ports `8080` (hedge TCP), `8081` (hedge gRPC), and `5432` (PostgreSQL).
 
 ```sh
 # Look up the latest Amazon Linux 2023 x86_64 AMI in your region:
@@ -79,10 +101,28 @@ $ aws ec2 create-launch-template \
     "KeyName":"keyName"
   }'
 
-# Test the Send and Broadcast APIs on any instance:
-$ curl -v localhost:9090/send -d "hello-leader"
-$ curl -v localhost:9090/broadcast -d "hello-all"
-$ curl -v localhost:9090/members
+# Create a 3-node multi-AZ ASG (replace subnet IDs with your VPC subnets):
+$ aws autoscaling create-auto-scaling-group \
+  --auto-scaling-group-name hedge-asg \
+  --launch-template LaunchTemplateName=hedge-lt,Version='1' \
+  --min-size 3 \
+  --max-size 3 \
+  --tags Key=Name,Value=hedge-asg \
+  --vpc-zone-identifier "{subnet1,subnet2,subnet3}"
+
+# On any instance, verify ClockBound 3.0, cluster membership, and RPCs:
+$ systemctl status clockbound hedge
+$ curl -s localhost:9090/members
+$ curl -s -X POST localhost:9090/send -d "hello-leader"
+$ curl -s -X POST localhost:9090/broadcast -d "hello-all"
+$ curl -s localhost:9090/streamsend
+$ curl -s localhost:9090/streambroadcast
+
+# Failover and rejoin smoke checks:
+# - Ungraceful crash: kill -9 $(pidof hedge) on the leader; another node takes over
+#   after lease expiry (~10s) and prunes the dead node from /members.
+# - Graceful stop: systemctl stop hedge on the leader; another node takes over cleanly.
+# - Rejoin: systemctl start hedge on stopped nodes; /members converges back to 3 nodes.
 ```
 
 <p align="left">
