@@ -6,7 +6,9 @@
 
 ## hedge-cb
 
-An AWS-native cluster membership and coordination [Go](https://go.dev/) library built on [spindle-cb](https://github.com/flowerinthenight/spindle-cb), [aws/clock-bound](https://github.com/aws/clock-bound), and PostgreSQL. It is a focused port of [hedge v3](https://github.com/flowerinthenight/hedge) for AWS Auto Scaling Groups and clusters.
+An AWS-native cluster membership and fleet orchestration [Go](https://go.dev/) library built on [spindle-cb](https://github.com/flowerinthenight/spindle-cb), [aws/clock-bound](https://github.com/aws/clock-bound), and PostgreSQL. It is a focused port of [hedge v3](https://github.com/flowerinthenight/hedge) for AWS Auto Scaling Groups and clusters.
+
+For fleet orchestration, prefer using `hedge-cb` over calling `spindle-cb` directly: `hedge-cb` embeds `spindle-cb` for leader election and adds membership tracking, leader-routed messaging, and pooled broadcasts in one package.
 
 Features:
 
