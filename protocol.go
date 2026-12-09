@@ -92,23 +92,26 @@ func doBroadcast(ctx context.Context, op *Op, conn net.Conn, msg string) {
 
 func doHeartbeat(ctx context.Context, op *Op, conn net.Conn, msg string) {
 	var sb strings.Builder
+	oldallm := op.getMembers()
 	op.addMember(strings.Split(msg, " ")[1])
 	fmt.Fprintf(&sb, "%s\n", op.encodeMembers())
 	conn.Write([]byte(sb.String()))
+	newallm := op.getMembers()
+	if len(oldallm) != len(newallm) && op.fnMemberChanged != nil {
+		diff := len(newallm) - len(oldallm)
+		op.fnMemberChanged(op.fnMemChangedData, []byte(fmt.Sprintf("%v", diff)))
+	}
 }
 
 func doMembers(ctx context.Context, op *Op, conn net.Conn, msg string) {
 	payload := strings.Split(msg, " ")[1]
 	decoded, _ := base64.StdEncoding.DecodeString(payload)
 	var m map[string]struct{}
-	json.Unmarshal(decoded, &m)
+	if err := json.Unmarshal(decoded, &m); err != nil || m == nil {
+		m = make(map[string]struct{})
+	}
 	m[op.hostPort] = struct{}{} // just to be sure
 	op.setMembers(m)            // then replace my records
-	members := op.getMembers()
-	mlist := []string{}
-	for k := range members {
-		mlist = append(mlist, k)
-	}
 
 	op.logger.Printf("%v member(s) tracked", len(op.getMembers()))
 	reply := op.buildAckReply(nil)
@@ -145,8 +148,6 @@ func handleMsg(ctx context.Context, op *Op, conn net.Conn) {
 			return
 		case strings.HasPrefix(msg, CmdLeader):
 			prefix = CmdLeader
-		case strings.HasPrefix(msg, addSpace(CmdWrite)):
-			prefix = addSpace(CmdWrite)
 		case strings.HasPrefix(msg, addSpace(CmdSend)):
 			prefix = addSpace(CmdSend)
 		case strings.HasPrefix(msg, addSpace(CmdBroadcast)):
@@ -155,16 +156,14 @@ func handleMsg(ctx context.Context, op *Op, conn net.Conn) {
 			prefix = addSpace(CmdPing)
 		case strings.HasPrefix(msg, addSpace(CmdMembers)):
 			prefix = addSpace(CmdMembers)
-		case strings.HasPrefix(msg, addSpace(CmdSemaphore)):
-			prefix = addSpace(CmdSemaphore)
-		case strings.HasPrefix(msg, addSpace(CmdSemAcquire)):
-			prefix = addSpace(CmdSemAcquire)
-		case strings.HasPrefix(msg, addSpace(CmdSemRelease)):
-			prefix = addSpace(CmdSemRelease)
 		default:
 			return // do nothing
 		}
 
-		fns[prefix](ctx, op, conn, msg)
+		fn, ok := fns[prefix]
+		if !ok {
+			return
+		}
+		fn(ctx, op, conn, msg)
 	}
 }

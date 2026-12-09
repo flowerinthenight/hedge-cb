@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"strconv"
@@ -28,26 +30,20 @@ import (
 )
 
 const (
-	CmdLeader     = "LDR" // for leader confirmation, reply="ACK"
-	CmdWrite      = "PUT" // write key/value, fmt="PUT <base64(payload)> [noappend]"
-	CmdSend       = "SND" // member to leader, fmt="SND <base64(payload)>"
-	CmdPing       = "HEY" // heartbeat to indicate availability, fmt="HEY [id]"
-	CmdMembers    = "MEM" // members info from leader to all, fmt="MEM base64(JSON(members))"
-	CmdBroadcast  = "ALL" // broadcast to all, fmt="ALL base64(payload)"
-	CmdAck        = "ACK" // generic reply, fmt="ACK"|"ACK base64(err)"|"ACK base64(JSON(members))"
-	CmdSemaphore  = "SEM" // create semaphore, fmt="SEM {name} {limit} {caller}, reply="ACK"
-	CmdSemAcquire = "SEA" // acquire semaphore, fmt="SEA {name} {caller}", reply="ACK[ base64([0:|1:]err)]" (0=final,1=retry)
-	CmdSemRelease = "SER" // release semaphore, fmt="SER {name} {caller}"
-
-	FlagNoAppend = "noappend"
+	CmdLeader    = "LDR" // for leader confirmation, reply="ACK"
+	CmdSend      = "SND" // member to leader, fmt="SND <base64(payload)>"
+	CmdPing      = "HEY" // heartbeat to indicate availability, fmt="HEY [id]"
+	CmdMembers   = "MEM" // members info from leader to all, fmt="MEM base64(JSON(members))"
+	CmdBroadcast = "ALL" // broadcast to all, fmt="ALL base64(payload)"
+	CmdAck       = "ACK" // generic reply, fmt="ACK"|"ACK base64(err)"|"ACK base64(JSON(members))"
 )
 
 var (
-	ErrNotRunning   = fmt.Errorf("hedge: not running")
-	ErrNoLeader     = fmt.Errorf("hedge: no leader available")
-	ErrNoHandler    = fmt.Errorf("hedge: no message handler")
-	ErrNotSupported = fmt.Errorf("hedge: not supported")
-	ErrInvalidConn  = fmt.Errorf("hedge: invalid connection")
+	ErrNotRunning   = errors.New("hedge: not running")
+	ErrNoLeader     = errors.New("hedge: no leader available")
+	ErrNoHandler    = errors.New("hedge: no message handler")
+	ErrNotSupported = errors.New("hedge: not supported")
+	ErrInvalidConn  = errors.New("hedge: invalid connection")
 
 	cctx = func(ctx context.Context) context.Context {
 		return context.WithValue(ctx, struct{}{}, nil)
@@ -55,22 +51,6 @@ var (
 )
 
 type FnMsgHandler func(data any, msg []byte) ([]byte, error)
-
-// KeyValue is for Put()/Get() callers.
-type KeyValue struct {
-	Key       string    `json:"key"`
-	Value     string    `json:"value"`
-	Timestamp time.Time `json:"timestamp"` // read-only, populated when Get()
-}
-
-// LogItem represents an item in our log.
-type LogItem struct {
-	Id        string
-	Key       string
-	Value     string
-	Leader    string
-	Timestamp time.Time
-}
 
 type Option interface {
 	Apply(*Op)
@@ -80,8 +60,8 @@ type withDuration int64
 
 func (w withDuration) Apply(op *Op) { op.lockTimeout = int64(w) }
 
-// WithDuration sets Op's internal spindle object's lease duration in milliseconds.
-// Defaults to 30000ms (30s) when not set. Minimum value is 2000ms (2s).
+// WithDuration sets Op's internal spindle object's lease duration in seconds.
+// Defaults to 30s when not set. Minimum value is 5s.
 func WithDuration(v int64) Option { return withDuration(v) }
 
 type withGroupSyncInterval time.Duration
@@ -89,12 +69,22 @@ type withGroupSyncInterval time.Duration
 func (w withGroupSyncInterval) Apply(op *Op) { op.syncInterval = time.Duration(w) }
 
 // WithGroupSyncInterval sets the internal interval timeout to sync membership
-// within the group in seconds. If not set, defaults to 30s. Minimum value is 2s.
+// within the group. If not set, defaults to 30s. Minimum value is 2s.
 func WithGroupSyncInterval(v time.Duration) Option { return withGroupSyncInterval(v) }
+
+// LeaderState represents the state of the lock passed to the leader callback.
+type LeaderState struct {
+	Data   any   // arbitrary data
+	Leader bool  // true if leader
+	Token  int64 // monotonic fencing token
+}
+
+// FnLeaderCallback is the node's callback function when a leader node is selected (or deselected).
+type FnLeaderCallback func(ctx context.Context, state LeaderState)
 
 type withLeaderCallback struct {
 	d any
-	f spindle.FnLeaderCallback
+	f FnLeaderCallback
 }
 
 func (w withLeaderCallback) Apply(op *Op) {
@@ -103,9 +93,8 @@ func (w withLeaderCallback) Apply(op *Op) {
 }
 
 // WithLeaderCallback sets the node's callback function that will be called
-// when a leader node selected (or deselected). The msg arg for f will be
-// set to either 0 or 1.
-func WithLeaderCallback(d any, f spindle.FnLeaderCallback) Option {
+// when a leader node is selected (or deselected).
+func WithLeaderCallback(d any, f FnLeaderCallback) Option {
 	return withLeaderCallback{d, f}
 }
 
@@ -124,14 +113,6 @@ func (w withLeaderHandler) Apply(op *Op) {
 // arbitrary data represented by d will be passed to the callback h every
 // time it is called. If d is nil, the default callback data will be the *Op
 // object itself. The handler's returning []byte will serve as reply.
-//
-// Typical flow would be:
-//  1. Any node (including the leader) calls the Send(...) API.
-//  2. The current leader handles the call by reading the input.
-//  3. Leader will then call FnLeaderHandler, passing the arbitrary data
-//     along with the message.
-//  4. FnLeaderHandler will process the data as leader, then returns the
-//     reply to the calling member.
 func WithLeaderHandler(d any, h FnMsgHandler) Option {
 	return withLeaderHandler{d, h}
 }
@@ -156,6 +137,56 @@ func (w withBroadcastHandler) Apply(op *Op) {
 func WithBroadcastHandler(d any, h FnMsgHandler) Option {
 	return withBroadcastHandler{d, h}
 }
+
+type withMembersChangedHandler struct {
+	d any
+	h FnMsgHandler
+}
+
+func (w withMembersChangedHandler) Apply(op *Op) {
+	op.fnMemChangedData = w.d
+	op.fnMemberChanged = w.h
+}
+
+// WithMembersChangedHandler sets the leader node's callback function for member changes.
+func WithMembersChangedHandler(d any, h FnMsgHandler) Option {
+	return withMembersChangedHandler{d, h}
+}
+
+type withBroadcastPoolSize int
+
+func (w withBroadcastPoolSize) Apply(op *Op) { op.broadcastPoolSize = int(w) }
+
+// WithBroadcastPoolSize sets the per-peer connection pool size used by the unary
+// Broadcast(...) API. Connections are reused across calls instead of dialed and
+// closed each time, which removes TCP connection churn under load. Defaults to 2.
+// A value of 0 disables pooling, restoring dial-per-call behavior.
+func WithBroadcastPoolSize(n int) Option { return withBroadcastPoolSize(n) }
+
+type withBroadcastTimeout time.Duration
+
+func (w withBroadcastTimeout) Apply(op *Op) { op.broadcastTimeout = time.Duration(w) }
+
+// WithBroadcastTimeout sets the default per-node round-trip timeout (dial + send +
+// recv) for the unary Broadcast(...) API. Defaults to 5s. A per-call
+// BroadcastArgs{Timeout: ...} overrides this.
+func WithBroadcastTimeout(d time.Duration) Option { return withBroadcastTimeout(d) }
+
+type withEnsureTable bool
+
+func (w withEnsureTable) Apply(op *Op) { op.ensureTable = bool(w) }
+
+// WithEnsureTable configures the internal spindle-cb lock to run
+// CREATE TABLE IF NOT EXISTS for the lock table on startup.
+func WithEnsureTable(v bool) Option { return withEnsureTable(v) }
+
+type withClock struct{ c spindle.Clock }
+
+func (w withClock) Apply(op *Op) { op.clock = w.c }
+
+// WithClock overrides the default ClockBound client used by the internal
+// spindle-cb lock. Intended for unit and integration tests.
+func WithClock(c spindle.Clock) Option { return withClock{c} }
 
 type withGrpcHostPort string
 
@@ -219,39 +250,40 @@ func WithLogger(v *log.Logger) Option { return withLogger{v} }
 
 // Op is our main instance for hedge operations.
 type Op struct {
-	hostPort     string  // this instance's id; address:port
-	grpcHostPort string  // default is host:port+1 (from `hostPort`)
-	db           *sql.DB // for spindle
-	lockTable    string  // spindle lock table
-	lockName     string  // spindle lock name
-	lockTimeout  int64   // spindle's lock lease duration in ms
+	hostPort     string        // this instance's id; address:port
+	grpcHostPort string        // default is host:port+1 (from `hostPort`)
+	db           *sql.DB       // PostgreSQL connection for spindle-cb
+	lockTable    string        // spindle lock table
+	lockName     string        // spindle lock name
+	lockTimeout  int64         // spindle's lock lease duration in seconds
+	ensureTable  bool          // passed to spindle.WithEnsureTable
+	clock        spindle.Clock // optional ClockBound override for tests
 
-	cbLeader           spindle.FnLeaderCallback
+	currentLeaderState atomic.Value // stores LeaderState
+
+	cbLeader           FnLeaderCallback
 	cbLeaderData       any
 	fnLeader           FnMsgHandler // leader message handler
 	fnLdrData          any          // arbitrary data passed to fnLeader
 	fnBroadcast        FnMsgHandler // broadcast message handler
 	fnBcData           any          // arbitrary data passed to fnBroadcast
+	fnMemberChanged    FnMsgHandler // member changes message handler
+	fnMemChangedData   any          // arbitrary data passed to fnMemberChanged
 	leaderStreamIn     chan *StreamMessage
 	leaderStreamOut    chan *StreamMessage
 	broadcastStreamIn  chan *StreamMessage
 	broadcastStreamOut chan *StreamMessage
 
-	sosLock *sync.Mutex
-	soss    map[string]*SoS // distributed memory
+	broadcastPoolSize int           // per-peer conn pool size for Broadcast; 0 disables pooling
+	broadcastTimeout  time.Duration // default per-node round-trip timeout for Broadcast
+	pool              *connPool     // client-side per-peer connection pool for Broadcast
 
 	*spindle.Lock                     // handles our distributed lock
 	members       map[string]struct{} // key=id
 	syncInterval  time.Duration       // ensure membership
 	mtx           sync.Mutex          // local mutex
-	mtxSem        sync.Mutex          // semaphore mutex
-	ensureOn      atomic.Int32        // 1=semaphore checker running
-	ensureCh      chan string         // please check this id
-	ensureCtx     context.Context
-	ensureCancel  context.CancelFunc
-	ensureDone    chan struct{}
-	active        atomic.Int32 // 1=running, 0=off
-	logger        *log.Logger  // internal logger
+	active        atomic.Int32        // 1=running, 0=off
+	logger        *log.Logger         // internal logger
 }
 
 // String implements the Stringer interface.
@@ -266,6 +298,34 @@ func (op *Op) Name() string { return op.HostPort() }
 // IsRunning returns true if Op is already running.
 func (op *Op) IsRunning() bool { return op.active.Load() == 1 }
 
+// HasLock returns true if this node is the leader, along with its fencing token.
+func (op *Op) HasLock() (bool, uint64) {
+	s := op.currentLeaderState.Load()
+	if s == nil {
+		return false, 0
+	}
+	state := s.(LeaderState)
+	return state.Leader, uint64(state.Token)
+}
+
+// Leader returns the current leader's ID from the PostgreSQL lock table.
+func (op *Op) Leader() (string, error) {
+	if op.db == nil {
+		return "", ErrNotRunning
+	}
+
+	var leader string
+	q := fmt.Sprintf("SELECT owner FROM %s WHERE name = $1 AND lease_until > 0", op.lockTable)
+	err := op.db.QueryRowContext(context.Background(), q, op.lockName).Scan(&leader)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNoLeader
+	}
+	if err != nil {
+		return "", err
+	}
+	return leader, nil
+}
+
 // Run starts the main handler. It blocks until ctx is cancelled,
 // optionally sending an error message to done when finished.
 func (op *Op) Run(ctx context.Context, done ...chan error) error {
@@ -276,7 +336,6 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 		}
 	}(&err)
 
-	// Some housekeeping.
 	if op.db == nil {
 		err = fmt.Errorf("hedge: sql.DB cannot be nil")
 		return err
@@ -304,7 +363,6 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 	var exitedTCP atomic.Int32
 	doneTCP := make(chan error, 1)
 
-	// This connection will be closed upon context termination.
 	tl, err := net.ListenTCP("tcp", addr)
 	if err != nil {
 		return err
@@ -336,6 +394,8 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 
 	gl, err := net.Listen("tcp", op.grpcHostPort)
 	if err != nil {
+		exitedTCP.Store(1)
+		tl.Close()
 		return err
 	}
 
@@ -345,39 +405,60 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 	gs := grpc.NewServer()
 	svc := &service{op: op}
 	pb.RegisterHedgeServer(gs, svc)
-	reflection.Register(gs) // register reflection service
+	reflection.Register(gs)
 	go gs.Serve(gl)
 
-	// Setup and start our internal spindle object.
-	op.Lock = spindle.New(
-		op.db,
-		op.lockTable,
-		fmt.Sprintf("hedge/spindle/lockname/%v", op.lockName),
+	if !strings.HasPrefix(op.lockName, "hedge/spindle/lockname/") {
+		op.lockName = fmt.Sprintf("hedge/spindle/lockname/%v", op.lockName)
+	}
+
+	spindleOpts := []spindle.Option{
 		spindle.WithDuration(op.lockTimeout),
 		spindle.WithId(op.hostPort),
-		spindle.WithLeaderCallback(op.cbLeaderData, func(data any, msg []byte) {
-			if op.cbLeader != nil {
-				m := fmt.Sprintf("%v %v", string(msg), op.Name())
-				op.cbLeader(data, []byte(m))
-			}
-		}),
+		spindle.WithEnsureTable(op.ensureTable),
+		spindle.WithLeaderCallback(op.cbLeaderData,
+			func(lctx context.Context, state spindle.LeaderState) {
+				hs := LeaderState{
+					Data:   state.Data,
+					Leader: state.Leader,
+					Token:  state.Token,
+				}
+				op.currentLeaderState.Store(hs)
+				if op.cbLeader != nil {
+					op.cbLeader(lctx, hs)
+				}
+			},
+		),
 		spindle.WithLogger(op.logger),
-	)
+		spindle.WithDebug(true),
+	}
+	if op.clock != nil {
+		spindleOpts = append(spindleOpts, spindle.WithClock(op.clock))
+	}
+
+	l, err := spindle.New(op.db, op.lockTable, op.lockName, spindleOpts...)
+	if err != nil {
+		exitedTCP.Store(1)
+		tl.Close()
+		gs.GracefulStop()
+		return err
+	}
+	op.Lock = l
 
 	spindleDone := make(chan error, 1)
 	ctxSpindle, cancel := context.WithCancel(context.Background())
 	op.Lock.Run(ctxSpindle, spindleDone)
 	defer func() {
-		cancel()      // stop spindle;
-		<-spindleDone // and wait
+		cancel()
+		<-spindleDone
 	}()
 
 	// Start tracking online members.
-	op.members[op.hostPort] = struct{}{}
+	op.addMember(op.hostPort)
 	membersDone := make(chan error, 1)
 	ctxMembers := cctx(ctx)
 	first := make(chan struct{}, 1)
-	first <- struct{}{} // immediately the first time
+	first <- struct{}{}
 	ticker := time.NewTicker(op.syncInterval)
 	defer func() {
 		ticker.Stop()
@@ -395,8 +476,8 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 			go func() {
 				for {
 					m := <-ch
-					switch {
-					case m == nil:
+					switch m {
+					case nil:
 						emdone <- struct{}{}
 						return
 					default:
@@ -407,34 +488,38 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 
 			var w sync.WaitGroup
 			allm := op.getMembers()
+			oldallm := make(map[string]struct{})
+			maps.Copy(oldallm, allm)
+
 			for k := range allm {
 				w.Add(1)
 				go func(id string) {
-					defer func() { w.Done() }()
+					defer w.Done()
 					timeout := time.Second * 5
 					conn, err := net.DialTimeout("tcp", id, timeout)
 					if err != nil {
-						ch <- &id // delete this
+						ch <- &id
 						return
 					}
 
+					defer conn.Close()
 					var sb strings.Builder
 					fmt.Fprintf(&sb, "%s\n", CmdPing)
 					r, err := op.send(conn, sb.String())
 					if err != nil {
-						ch <- &id // delete this
+						ch <- &id
 						return
 					}
 
 					if r != CmdAck {
-						ch <- &id // delete this
+						ch <- &id
 					}
 				}(k)
 			}
 
 			w.Wait()
-			ch <- nil // close;
-			<-emdone  // and wait
+			ch <- nil
+			<-emdone
 			for _, rm := range todel {
 				if rm != "" {
 					op.logger.Printf("[leader] delete %v", rm)
@@ -442,8 +527,14 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 				}
 			}
 
+			newallm := op.getMembers()
+			if len(oldallm) != len(newallm) && op.fnMemberChanged != nil {
+				diff := len(newallm) - len(oldallm)
+				op.fnMemberChanged(op.fnMemChangedData, []byte(fmt.Sprintf("%v", diff)))
+			}
+
 			// Broadcast active members to all.
-			for k := range op.getMembers() {
+			for k := range newallm {
 				w.Add(1)
 				go func(id string) {
 					defer w.Done()
@@ -485,8 +576,9 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 
 			b, _ := base64.StdEncoding.DecodeString(r)
 			var allm map[string]struct{}
-			json.Unmarshal(b, &allm)
-			op.setMembers(allm)
+			if err := json.Unmarshal(b, &allm); err == nil && allm != nil {
+				op.setMembers(allm)
+			}
 		}
 
 		for {
@@ -505,7 +597,7 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 			}
 
 			if hbactive.Load() == 0 {
-				go fnHeartbeat() // tell leader we're online
+				go fnHeartbeat()
 			}
 
 			if hl, _ := op.HasLock(); !hl {
@@ -513,7 +605,7 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 			}
 
 			if active.Load() == 0 {
-				go fnEnsureMembers() // leader only
+				go fnEnsureMembers()
 			}
 		}
 	}()
@@ -521,38 +613,22 @@ func (op *Op) Run(ctx context.Context, done ...chan error) error {
 	op.active.Store(1)
 	defer op.active.Store(0)
 
-	<-ctx.Done() // wait for termination
+	<-ctx.Done()
 
-	exitedTCP.Store(1) // don't print err in tl.Accept
-	tl.Close()         // will cause tl.Accept to fail
+	exitedTCP.Store(1)
+	tl.Close()
 
-	gs.GracefulStop() // stop grpc server
-	if op.ensureOn.Load() == 1 {
-		op.ensureCancel() // stop semaphore checker;
-		<-op.ensureDone   // and wait
+	if op.pool != nil {
+		op.pool.closeAll()
 	}
 
+	gs.GracefulStop()
 	return nil
 }
 
-// NewSoS returns an object for writing data to spill-over
-// storage across the cluster. The order of writing is local
-// memory, local disk, other pod's memory, other pod's disk,
-// and so on.
-func (op *Op) NewSoS(name string, opts ...*SoSOptions) *SoS {
-	op.sosLock.Lock()
-	defer op.sosLock.Unlock()
-	if _, ok := op.soss[name]; ok {
-		return op.soss[name]
-	}
-
-	op.soss[name] = newSoS(name, op, opts...)
-	return op.soss[name]
-}
-
 // Send sends msg to the current leader. Any node can send messages,
-// including the leader itself (send to self). It also blocks until
-// it receives the reply from the leader's message handler.
+// including the leader itself (send to self). It blocks until it receives
+// the reply from the leader's message handler.
 func (op *Op) Send(ctx context.Context, msg []byte) ([]byte, error) {
 	conn, err := op.getLeaderConn(ctx)
 	if err != nil {
@@ -589,13 +665,9 @@ type StreamToLeaderOutput struct {
 	Out chan *StreamMessage `json:"out"`
 }
 
-// StreamToLeader returns an input and output channels for streaming to leader.
-// To use the channels, send your request message(s) to the input channel, close
-// it (i.e. close(input)), then read the replies from the output channel. This
-// function will close the output channel when done.
-//
-// StreamToLeader is sequential in the sense that you need to send all your input
-// messages first before getting any response from the leader.
+// StreamToLeader returns input and output channels for streaming to the leader.
+// Send request messages to In, close In, then read replies from Out. Out is
+// closed automatically when done.
 func (op *Op) StreamToLeader(ctx context.Context) (*StreamToLeaderOutput, error) {
 	if op.leaderStreamIn == nil || op.leaderStreamOut == nil {
 		return nil, fmt.Errorf("hedge: input/output channel(s) cannot be nil")
@@ -609,6 +681,7 @@ func (op *Op) StreamToLeader(ctx context.Context) (*StreamToLeaderOutput, error)
 	client := pb.NewHedgeClient(conn)
 	stream, err := client.Send(ctx)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 
@@ -620,8 +693,6 @@ func (op *Op) StreamToLeader(ctx context.Context) (*StreamToLeaderOutput, error)
 		Out: make(chan *StreamMessage),
 	}
 
-	// Exit only when input channel is closed by the caller.
-	// We don't wait for this goroutine.
 	go func() {
 		var err error
 		for m := range ret.In {
@@ -643,8 +714,6 @@ func (op *Op) StreamToLeader(ctx context.Context) (*StreamToLeaderOutput, error)
 		reply <- err
 	}()
 
-	// Exit only when streaming response is done.
-	// We don't wait for this goroutine.
 	go func() {
 		defer func() {
 			close(ret.Out)
@@ -662,6 +731,10 @@ func (op *Op) StreamToLeader(ctx context.Context) (*StreamToLeaderOutput, error)
 			if err == io.EOF {
 				return
 			}
+			if err != nil {
+				ret.Out <- &StreamMessage{Error: err}
+				return
+			}
 
 			ret.Out <- &StreamMessage{Payload: resp}
 		}
@@ -677,24 +750,17 @@ type BroadcastOutput struct {
 }
 
 type BroadcastArgs struct {
-	SkipSelf bool // if true, skip broadcasting to self
-	Out      chan BroadcastOutput
+	SkipSelf   bool // if true, skip broadcasting to self
+	Out        chan BroadcastOutput
+	OnlySendTo []string      // if set, only send to these member(s)
+	Timeout    time.Duration // per-node round-trip timeout (dial + send + recv); defaults to 5s (or WithBroadcastTimeout)
 }
 
-// Broadcast sends msg to all nodes (send to all). Any node can broadcast messages, including the
-// leader itself. Note that this is best-effort basis only; by the time you call this API, the
-// handler might not have all the active members in record yet, as is the usual situation with
-// k8s deployments, where pods come and go, and our internal heartbeat protocol hasn't been
-// completed yet. This call will also block until it receives all the reply from all nodes'
-// broadcast handlers.
-//
-// If args[].Out is set, the output will be streamed to that channel instead. Useful if you prefer
-// a streamed output (as reply comes) instead of waiting for all replies before returning. If set,
-// the return value (output slice) will be set to empty []. Also, close() will be called on the
-// Out channel to indicate streaming end.
+// Broadcast sends msg to all tracked nodes (best-effort). If args[0].Out is set,
+// replies are streamed to that channel and Out is closed when all nodes finish.
 func (op *Op) Broadcast(ctx context.Context, msg []byte, args ...BroadcastArgs) []BroadcastOutput {
 	if op.active.Load() != 1 || op.fnBroadcast == nil {
-		return nil // not running or no broadcast support
+		return nil
 	}
 
 	var stream bool
@@ -706,6 +772,16 @@ func (op *Op) Broadcast(ctx context.Context, msg []byte, args ...BroadcastArgs) 
 		delete(members, op.Name())
 	}
 
+	if len(args) > 0 && len(args[0].OnlySendTo) > 0 {
+		filtered := make(map[string]struct{})
+		for _, v := range args[0].OnlySendTo {
+			if _, ok := members[v]; ok {
+				filtered[v] = struct{}{}
+			}
+		}
+		members = filtered
+	}
+
 	switch {
 	case len(args) > 0 && args[0].Out != nil:
 		outch = args[0].Out
@@ -714,22 +790,18 @@ func (op *Op) Broadcast(ctx context.Context, msg []byte, args ...BroadcastArgs) 
 		outch = make(chan BroadcastOutput, len(members))
 	}
 
+	timeout := op.broadcastTimeout
+	if len(args) > 0 && args[0].Timeout > 0 {
+		timeout = args[0].Timeout
+	}
+
+	payload := fmt.Sprintf("%s %s\n", CmdBroadcast, base64.StdEncoding.EncodeToString(msg))
+
 	for k := range members {
 		w.Add(1)
 		go func(id string) {
 			defer w.Done()
-			timeout := time.Second * 5
-			conn, err := net.DialTimeout("tcp", id, timeout)
-			if err != nil {
-				outch <- BroadcastOutput{Id: id, Error: err}
-				return
-			}
-
-			defer conn.Close()
-			enc := base64.StdEncoding.EncodeToString(msg)
-			var sb strings.Builder
-			fmt.Fprintf(&sb, "%s %s\n", CmdBroadcast, enc)
-			reply, err := op.send(conn, sb.String())
+			reply, err := op.broadcastTo(ctx, id, payload, timeout)
 			if err != nil {
 				outch <- BroadcastOutput{Id: id, Error: err}
 				return
@@ -751,13 +823,29 @@ func (op *Op) Broadcast(ctx context.Context, msg []byte, args ...BroadcastArgs) 
 		}(k)
 	}
 
-	w.Wait()
-	switch {
-	case stream:
+	done := make(chan struct{})
+	go func() { w.Wait(); close(done) }()
+
+	if stream {
+		<-done
 		close(args[0].Out)
-	default:
-		for range members {
-			outs = append(outs, <-outch)
+		return outs
+	}
+
+	for len(outs) < len(members) {
+		select {
+		case o := <-outch:
+			outs = append(outs, o)
+		case <-done:
+			for len(outch) > 0 {
+				outs = append(outs, <-outch)
+			}
+			return outs
+		case <-ctx.Done():
+			for len(outch) > 0 {
+				outs = append(outs, <-outch)
+			}
+			return outs
 		}
 	}
 
@@ -773,20 +861,10 @@ type StreamBroadcastOutput struct {
 	Outs map[string]chan *StreamMessage
 }
 
-// StreamBroadcast returns input and output channels for doing streaming broadcasts. Any node can broadcast messages,
-// including the leader itself. Note that this is best-effort basis only; by the time you call this API, the handler
-// might not have all the active members in record yet, as is the usual situation with k8s deployments, where pods
-// come and go, and our internal heartbeat protocol hasn't been completed yet. This call will also block until it
-// receives all the reply from all nodes' broadcast handlers.
-//
-// To use the channels, send your request message(s) to the input channel, close it (i.e. close(input)), then read
-// the replies from the output channels. This function will close all output channels when done.
-//
-// StreamBroadcast is sequential in the sense that you need to send all your input messages first before getting
-// any response from all the nodes.
+// StreamBroadcast returns input and output channels for streaming broadcasts.
 func (op *Op) StreamBroadcast(ctx context.Context, args ...StreamBroadcastArgs) (*StreamBroadcastOutput, error) {
 	if op.active.Load() != 1 {
-		return nil, nil // not running
+		return nil, nil
 	}
 
 	members := op.getMembers()
@@ -810,6 +888,9 @@ func (op *Op) StreamBroadcast(ctx context.Context, args ...StreamBroadcastArgs) 
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		lconn, err := grpc.NewClient(gHostPort, opts...)
 		if err != nil {
+			for _, c := range conns {
+				c.Close()
+			}
 			return nil, err
 		}
 
@@ -828,8 +909,6 @@ func (op *Op) StreamBroadcast(ctx context.Context, args ...StreamBroadcastArgs) 
 	id := uuid.NewString()
 	reply := make(chan error)
 
-	// Exit only when input channel is closed by the caller.
-	// We don't wait for this goroutine.
 	go func() {
 		for m := range ret.In {
 			if m.Payload.Meta == nil {
@@ -852,8 +931,6 @@ func (op *Op) StreamBroadcast(ctx context.Context, args ...StreamBroadcastArgs) 
 		reply <- nil
 	}()
 
-	// Exit only when all streaming responses from all nodes are done.
-	// We don't wait for this goroutine.
 	go func() {
 		defer func() {
 			for _, v := range ret.Outs {
@@ -865,7 +942,7 @@ func (op *Op) StreamBroadcast(ctx context.Context, args ...StreamBroadcastArgs) 
 			}
 		}()
 
-		<-reply // input done
+		<-reply
 
 		var w sync.WaitGroup
 		for k, v := range streams {
@@ -875,6 +952,10 @@ func (op *Op) StreamBroadcast(ctx context.Context, args ...StreamBroadcastArgs) 
 				for {
 					resp, err := stream.Recv()
 					if err == io.EOF {
+						return
+					}
+					if err != nil {
+						ret.Outs[node] <- &StreamMessage{Error: err}
 						return
 					}
 
@@ -898,6 +979,61 @@ func (op *Op) Members() []string {
 	}
 
 	return members
+}
+
+// sendCtx writes msg and reads the reply on conn, bounding the whole round trip
+// (Write + ReadString) with a deadline: the sooner of timeout-from-now and the
+// caller ctx's deadline, if any. The deadline is cleared before returning so a
+// healthy conn can go back to the pool without a stale deadline.
+func (op *Op) sendCtx(ctx context.Context, conn net.Conn, msg string, timeout time.Duration) (string, error) {
+	if conn == nil {
+		return "", ErrInvalidConn
+	}
+
+	dl := time.Now().Add(timeout)
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+
+	conn.SetDeadline(dl)
+	defer conn.SetDeadline(time.Time{})
+	return op.send(conn, msg)
+}
+
+// broadcastTo sends payload to member id over a pooled (or freshly dialed)
+// connection and returns the raw reply. On any write/read/deadline error the conn
+// is discarded. If the first attempt used a reused pooled conn, a single retry
+// on a fresh connection is attempted.
+func (op *Op) broadcastTo(ctx context.Context, id, payload string, timeout time.Duration) (string, error) {
+	conn, reused, err := op.pool.get(ctx, id, timeout)
+	if err != nil {
+		return "", err
+	}
+
+	reply, err := op.sendCtx(ctx, conn, payload, timeout)
+	if err == nil {
+		op.pool.put(id, conn)
+		return reply, nil
+	}
+
+	op.pool.discard(conn)
+	if !reused {
+		return "", err
+	}
+
+	conn, _, err = op.pool.get(ctx, id, timeout)
+	if err != nil {
+		return "", err
+	}
+
+	reply, err = op.sendCtx(ctx, conn, payload, timeout)
+	if err != nil {
+		op.pool.discard(conn)
+		return "", err
+	}
+
+	op.pool.put(id, conn)
+	return reply, nil
 }
 
 func (op *Op) send(conn net.Conn, msg string) (string, error) {
@@ -937,10 +1073,9 @@ func (op *Op) buildAckReply(err error) string {
 		ee := base64.StdEncoding.EncodeToString([]byte(err.Error()))
 		fmt.Fprintf(&sb, "%s %s\n", CmdAck, ee)
 		return sb.String()
-	} else {
-		fmt.Fprintf(&sb, "%s\n", CmdAck)
-		return sb.String()
 	}
+	fmt.Fprintf(&sb, "%s\n", CmdAck)
+	return sb.String()
 }
 
 func (op *Op) getLeaderConn(ctx context.Context) (net.Conn, error) {
@@ -948,9 +1083,9 @@ func (op *Op) getLeaderConn(ctx context.Context) (net.Conn, error) {
 	var err error
 	subctx := context.WithValue(ctx, struct{}{}, nil)
 	first := make(chan struct{}, 1)
-	first <- struct{}{} // immediately the first time
-	tcnt, tlimit := int64(0), (op.lockTimeout/2000)*2
-	ticker := time.NewTicker(time.Second * 2) // processing can be more than this
+	first <- struct{}{}
+	tcnt, tlimit := int64(0), op.lockTimeout
+	ticker := time.NewTicker(time.Second * 2)
 	defer ticker.Stop()
 
 	var active atomic.Int32
@@ -984,7 +1119,6 @@ func (op *Op) getLeaderConn(ctx context.Context) (net.Conn, error) {
 			return nil, ErrNoLeader
 		}
 
-		// Create a new connection to the confirmed leader.
 		return net.DialTimeout("tcp", leader, timeout)
 	}
 
@@ -1021,18 +1155,17 @@ func (op *Op) getLeaderConn(ctx context.Context) (net.Conn, error) {
 		}
 	}
 
-	return conn, nil
+	return conn, err
 }
 
-// Don't forget to close the returned connection.
 func (op *Op) getLeaderGrpcConn(ctx context.Context) (*grpc.ClientConn, error) {
 	var conn *grpc.ClientConn
 	var err error
 	subctx := context.WithValue(ctx, struct{}{}, nil)
 	first := make(chan struct{}, 1)
-	first <- struct{}{} // immediately the first time
-	tcnt, tlimit := int64(0), (op.lockTimeout/2000)*2
-	ticker := time.NewTicker(time.Second * 2) // processing can be more than this
+	first <- struct{}{}
+	tcnt, tlimit := int64(0), op.lockTimeout
+	ticker := time.NewTicker(time.Second * 2)
 	defer ticker.Stop()
 
 	var active atomic.Int32
@@ -1048,7 +1181,6 @@ func (op *Op) getLeaderGrpcConn(ctx context.Context) (*grpc.ClientConn, error) {
 			return nil, ErrNoLeader
 		}
 
-		// Get the gRPC host:port.
 		h, _, _ := net.SplitHostPort(leader)
 		_, gp, _ := net.SplitHostPort(op.grpcHostPort)
 		gleader := net.JoinHostPort(h, gp)
@@ -1096,16 +1228,13 @@ func (op *Op) getLeaderGrpcConn(ctx context.Context) (*grpc.ClientConn, error) {
 		}
 	}
 
-	return conn, nil
+	return conn, err
 }
 
 func (op *Op) getMembers() map[string]struct{} {
 	op.mtx.Lock()
 	copy := make(map[string]struct{})
-	for k, v := range op.members {
-		copy[k] = v
-	}
-
+	maps.Copy(copy, op.members)
 	op.mtx.Unlock()
 	return copy
 }
@@ -1131,44 +1260,45 @@ func (op *Op) addMember(id string) {
 
 func (op *Op) delMember(id string) {
 	op.mtx.Lock()
-	defer op.mtx.Unlock()
 	delete(op.members, id)
+	op.mtx.Unlock()
+
+	// Drop any pooled connections to the departed peer (rollout or scale-down).
+	if op.pool != nil {
+		op.pool.remove(id)
+	}
 }
 
-// New creates an instance of Op. hostPort can be in "ip:port" format, or ":port" format, in which case
-// the IP part will be resolved internally, or empty, in which case port 8080 will be used. The internal
-// spindle object's lock table name will be lockTable, and lockName is the lock name. logTable will
-// serve as our append-only, distributed key/value storage table. If logTable is empty, Put, Get, and
-// Semaphore features will be disabled.
+// New creates an instance of Op. hostPort can be in "ip:port" format, ":port" format
+// (in which case the IP part is resolved internally), or empty (port 8080). lockTable
+// and lockName identify the PostgreSQL lock table and lock key used by spindle-cb.
 func New(db *sql.DB, hostPort, lockTable, lockName string, opts ...Option) *Op {
 	op := &Op{
-		hostPort:   hostPort,
-		db:         db,
-		lockTable:  lockTable,
-		lockName:   lockName,
-		members:    make(map[string]struct{}),
-		ensureCh:   make(chan string),
-		ensureDone: make(chan struct{}, 1),
-		sosLock:    &sync.Mutex{},
-		soss:       map[string]*SoS{},
-		Lock:       &spindle.Lock{}, // init later
+		hostPort:          hostPort,
+		db:                db,
+		lockTable:         lockTable,
+		lockName:          lockName,
+		members:           make(map[string]struct{}),
+		Lock:              &spindle.Lock{},
+		broadcastPoolSize: defaultBroadcastPoolSize,
+		broadcastTimeout:  defaultBroadcastTimeout,
 	}
 
 	for _, opt := range opts {
 		opt.Apply(op)
 	}
 
+	op.pool = newConnPool(op.broadcastPoolSize)
+
 	host, port, _ := net.SplitHostPort(op.hostPort)
 	switch {
 	case host == "" && port != "":
-		// We will use memberlist for IP resolution.
 		list, _ := memberlist.Create(memberlist.DefaultLANConfig())
 		localNode := list.LocalNode()
 		lh, _, _ := net.SplitHostPort(localNode.Address())
 		op.hostPort = net.JoinHostPort(lh, port)
 		list.Shutdown()
 	case host == "" && port == "":
-		// We will use memberlist for IP resolution.
 		list, _ := memberlist.Create(memberlist.DefaultLANConfig())
 		localNode := list.LocalNode()
 		lh, _, _ := net.SplitHostPort(localNode.Address())
@@ -1176,7 +1306,7 @@ func New(db *sql.DB, hostPort, lockTable, lockName string, opts ...Option) *Op {
 		list.Shutdown()
 	}
 
-	// Our gRPC host:port by default is set to host:port+1.
+	// Our gRPC host:port defaults to host:port+1.
 	if op.grpcHostPort == "" {
 		host, port, _ := net.SplitHostPort(op.hostPort)
 		pi, _ := strconv.Atoi(port)
@@ -1185,9 +1315,9 @@ func New(db *sql.DB, hostPort, lockTable, lockName string, opts ...Option) *Op {
 
 	switch {
 	case op.lockTimeout == 0:
-		op.lockTimeout = 30000 // default 30s
-	case op.lockTimeout < 2000:
-		op.lockTimeout = 2000 // minimum 2s
+		op.lockTimeout = 30 // default 30s
+	case op.lockTimeout < 5:
+		op.lockTimeout = 5 // minimum 5s
 	}
 
 	switch {
@@ -1207,19 +1337,18 @@ func New(db *sql.DB, hostPort, lockTable, lockName string, opts ...Option) *Op {
 
 type SendToLeaderArgs struct {
 	// Number of retry attempts to contact the leader.
-	// Defaults to 10. If set to a negative number, it
-	// will retry forever.
+	// Defaults to 10. If negative, retries forever.
 	Retries int
 }
 
-// SendToLeader is a wrapper to hedge.Send() with builtin retry mechanisms.
+// SendToLeader is a wrapper around Op.Send() with builtin retry and backoff.
 func SendToLeader(ctx context.Context, op *Op, m []byte, args ...*SendToLeaderArgs) ([]byte, error) {
 	if op == nil {
 		return nil, fmt.Errorf("hedge: op cannot be nil")
 	}
 
 	retries := 10
-	if len(args) > 0 {
+	if len(args) > 0 && args[0] != nil {
 		retries = args[0].Retries
 	}
 
@@ -1268,7 +1397,7 @@ func SendToLeader(ctx context.Context, op *Op, m []byte, args ...*SendToLeaderAr
 			if err != nil {
 				time.Sleep(bo.Pause())
 			} else {
-				res = r // to outside
+				res = r
 				return
 			}
 
