@@ -73,22 +73,26 @@ docker run --rm -d --name hedge-pg \
   -e POSTGRES_DB=spindle \
   -p 5432:5432 postgres:16
 
+DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable"
+
 # macOS (or Linux with libclockbound installed):
-POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
-  go test -race -v ./...
+POSTGRES_DSN="$DSN" go test -race -v ./...
 
 # Linux without libclockbound installed:
-POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
-  CGO_ENABLED=0 go test -v ./...
+POSTGRES_DSN="$DSN" CGO_ENABLED=0 go test -v ./...
 ```
 
 **Using Amazon Aurora DSQL:** Works unmodified against Aurora DSQL. Configure your `*sql.DB` with IAM token refresh (for example, `awslabs/aurora-dsql-connectors/go/pgx` or a `pgx` `BeforeConnect` hook) and `db.SetConnMaxLifetime(45 * time.Minute)` to stay within Aurora DSQL's 1-hour connection limit. For quick CLI testing:
 
 ```sh
 HOST="<cluster-id>.dsql.<region>.on.aws"
-TOKEN=$(aws dsql generate-db-connect-admin-auth-token --region <region> --hostname "$HOST")
-POSTGRES_DSN="postgres://admin:$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TOKEN")@${HOST}:5432/postgres?sslmode=require" \
-  go test -race -v -run 'TestPostgresCluster' ./...
+TOKEN=$(aws dsql generate-db-connect-admin-auth-token \
+  --region <region> --hostname "$HOST")
+PASS=$(python3 -c \
+  'import sys, urllib.parse as u; print(u.quote(sys.argv[1], safe=""))' \
+  "$TOKEN")
+DSN="postgres://admin:${PASS}@${HOST}:5432/postgres?sslmode=require"
+POSTGRES_DSN="$DSN" go test -race -v -run 'TestPostgresCluster' ./...
 ```
 
 ## Running a multi-node cluster on AWS
