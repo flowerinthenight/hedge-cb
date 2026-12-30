@@ -4,7 +4,7 @@ go 1.24.0
 
 require (
 	github.com/flowerinthenight/hedge-proto v0.1.0
-	github.com/flowerinthenight/spindle-cb v0.2.0-rc.0
+	github.com/flowerinthenight/spindle-cb v0.2.0
 	github.com/google/uuid v1.6.0
 	github.com/googleapis/gax-go/v2 v2.15.0
 	github.com/hashicorp/memberlist v0.5.3
@@ -15,7 +15,7 @@ require (
 
 require (
 	github.com/armon/go-metrics v0.4.1 // indirect
-	github.com/flowerinthenight/clockbound-ffi-go v0.2.0-rc.0 // indirect
+	github.com/flowerinthenight/clockbound-ffi-go v0.2.0 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-immutable-radix v1.3.1 // indirect

@@ -50,7 +50,7 @@ jobs:
     - name: 'Verify ClockBound CGO compilation'
       run: |
         ROOTDIR=$PWD
-        cd /tmp/ && git clone --depth 1 https://github.com/aws/clock-bound
+        cd /tmp/ && git clone --depth 1 --branch 3.0.0 https://github.com/aws/clock-bound
         sudo cp -v clock-bound/clock-bound-ffi/include/clockbound.h /usr/include/
         cd $ROOTDIR/
         go vet ./...

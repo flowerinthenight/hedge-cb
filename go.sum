@@ -16,12 +16,12 @@ github.com/circonus-labs/circonusllhist v0.1.3/go.mod h1:kMXHVDlOchFAehlya5ePtbp
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/flowerinthenight/clockbound-ffi-go v0.2.0-rc.0 h1:YmsRLMJmkk/uA54zwu8zZWtkexCBBuIKL1l4euEO3e4=
-github.com/flowerinthenight/clockbound-ffi-go v0.2.0-rc.0/go.mod h1:LPrvpfRydmfYw2suB0iWoIWO7i65RjxQ30fF7/v3s1U=
+github.com/flowerinthenight/clockbound-ffi-go v0.2.0 h1:Gd5psDLgiEqOxC3KuZcMDi38pc0aAYkT2kItQleO2Gc=
+github.com/flowerinthenight/clockbound-ffi-go v0.2.0/go.mod h1:LPrvpfRydmfYw2suB0iWoIWO7i65RjxQ30fF7/v3s1U=
 github.com/flowerinthenight/hedge-proto v0.1.0 h1:JnFbUGrTddE8wlxyzxzEa3ZVhZX8svJ3GAY1v5vmB1E=
 github.com/flowerinthenight/hedge-proto v0.1.0/go.mod h1:MX38DIqqM328L1TbbUcBmqEyo7eY7znOSdyKwakc6Rg=
-github.com/flowerinthenight/spindle-cb v0.2.0-rc.0 h1:q0xo0sgXKjpPgfPneOYlYYHrQGKOqPuj/+S/QPpD2v4=
-github.com/flowerinthenight/spindle-cb v0.2.0-rc.0/go.mod h1:SAVhjyqJ4JBLA87Wd4LhQOwW8sgBJhwTEQv5Hbh9r4s=
+github.com/flowerinthenight/spindle-cb v0.2.0 h1:w4eQ+AsCBtSe140hdz2gJgP2YhaaLWvrZTCvMUscjO4=
+github.com/flowerinthenight/spindle-cb v0.2.0/go.mod h1:WcbkjyeCa16IWAAQooIYLc9wS5PZMT0rDHY7Q8ziwko=
 github.com/go-kit/kit v0.8.0/go.mod h1:xBxKIO96dXMWWy0MnWVtmwkA9/13aqxPnvrjFYMA2as=
 github.com/go-kit/kit v0.9.0/go.mod h1:xBxKIO96dXMWWy0MnWVtmwkA9/13aqxPnvrjFYMA2as=
 github.com/go-kit/log v0.1.0/go.mod h1:zbhenjAZHb184qTLMA9ZjW7ThYL0H2mk7Q6pNt4vbaY=

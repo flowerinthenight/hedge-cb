@@ -2,7 +2,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/flowerinthenight/hedge-cb.svg)](https://pkg.go.dev/github.com/flowerinthenight/hedge-cb)
 
 > [!IMPORTANT]
-> The `v3` branch (default) aligns with [hedge v3](https://github.com/flowerinthenight/hedge) and targets [spindle-cb v3](https://github.com/flowerinthenight/spindle-cb) + ClockBound v3 (`main` / `3.0.0-rc.0`+). For the legacy ClockBound 2.0 / spindle v2 version, see the `main` branch.
+> The `v3` branch (default) aligns with [hedge v3](https://github.com/flowerinthenight/hedge) and targets [spindle-cb v3](https://github.com/flowerinthenight/spindle-cb) + ClockBound v3 (`3.0.0`+). For the legacy ClockBound 2.0 / spindle v2 version, see the `main` branch.
 
 ## hedge-cb
 

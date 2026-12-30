@@ -9,7 +9,7 @@ export RUSTUP_HOME=/root/.rustup
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 export PATH="/root/.cargo/bin:$PATH"
 
-git clone --depth 1 https://github.com/aws/clock-bound /opt/clock-bound
+git clone --depth 1 --branch 3.0.0 https://github.com/aws/clock-bound /opt/clock-bound
 cd /opt/clock-bound
 
 cargo build --release -p clock-bound --features daemon --bin clockbound --bin cbctl
